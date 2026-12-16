@@ -2,9 +2,9 @@
 
 ## Product intent & audience
 
-- HerbAura: e-commerce site for herbal products; customers expect premium natural/wellness shopping experience.
-- Product categories: Herbal Hair Care, Skin Care, Oils, Powders, Natural Soaps (5 categories).
-- Fully functional (not static): product browsing, search/filters, cart, wishlist, auth, checkout, order history, admin dashboard (product CRUD + order status).
+- HerbAura: e-commerce site for herbal products; premium natural/wellness shopping experience.
+- Categories: Herbal Hair Care, Skin Care, Oils, Powders, Natural Soaps (5 categories).
+- Fully functional: browsing, search/filters, cart, wishlist, auth, checkout, order history, admin dashboard (product CRUD + order status).
 
 ## Brand personality & voice
 
@@ -13,23 +13,23 @@
 ## Visual design & UX direction
 
 - Theme: forest green, sage green, cream, beige.
-- Professional product cards, modern navbar, hero banner with real herbal photography, category cards, bestsellers grid.
-- Smooth hover effects and animations; fully responsive (mobile/tablet/desktop).
+- Product cards, modern navbar, hero banner with real herbal photography, category cards, bestsellers grid.
+- Smooth hover effects/animations; fully responsive.
 
 ## Decisions, constraints & rationale
 
 - Frontend: HTML5/CSS3/vanilla JS only — no React/Next/Vue/Angular/TypeScript (explicit user constraint).
-- Backend: Python Flask + SQLite; strict frontend/backend separation.
-- Structure: `frontend/index.html`, `frontend/style.css`, `frontend/script.js`; `backend/app.py`, `backend/database.py`, `backend/templates/`, `backend/static/`; `requirements.txt`, `README.md`.
-- SQLite tables: users, products, categories, cart, orders, order_items; DB auto-creates and seeds 15 sample products on first run.
-- Auth with registration/login/logout; session-based; passwords stored securely — never place credentials in memory or code comments.
-- No fake payment integration; checkout saves orders as "pending" and is structured for future gateway hookup.
-- Admin product images currently via URLs (no upload feature yet).
-- Run locally: `pip install -r requirements.txt`, `python backend/app.py`, open http://127.0.0.1:5000.
+- Backend: Python Flask; strict frontend/backend separation. Structure: `frontend/{index.html,style.css,script.js}`, `backend/{app.py,database.py}`, `requirements.txt`, `README.md`.
+- **Migrated from SQLite to PostgreSQL** (Neon-compatible) via psycopg layer in `database.py` reading `DATABASE_URL`; env-based admin (`ADMIN_EMAIL`, `ADMIN_PASSWORD`), env `SECRET_KEY`. Demo credentials removed from frontend.
+- `app.py`: per-request connections, static file serving, Gunicorn production entry point. Added psycopg + gunicorn to requirements.
+- Tables: users, products, categories, cart, orders, order_items; auto-create + seed (5 categories, 15 products) on first start; re-init idempotent under concurrent workers.
+- No payment gateway yet; checkout saves orders as "pending" (order IDs like HA-######), stock deducted, cart cleared.
+- Full end-to-end test suite passed against real Postgres under Gunicorn: DB init, catalog/search/filters, auth, cart, wishlist, checkout, order history, admin CRUD + order status, static files. Two bugs fixed during testing (cursor wrapper consuming SELECT results; `RETURNING id` after trailing semicolon).
+- Admin product images via URLs (no upload feature yet).
 
 ## Open questions & assumptions
 
-- Payment gateway: which provider to integrate later.
-- Order confirmation emails not yet implemented.
-- Product image uploads from admin dashboard pending (URL-based for now).
+- Remaining deployment (user side): push to GitHub (no Git remote configured), create Neon DB + Render service per README's "Deploying to Render" guide, set 4 env vars (`DATABASE_URL`, `SECRET_KEY`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`), deploy.
+- Payment gateway provider not chosen; order confirmation emails not implemented.
+- Admin image uploads pending (URL-based for now).
 - Sample product data assumed sufficient until real inventory is provided.

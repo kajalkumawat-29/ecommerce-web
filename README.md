@@ -1,7 +1,8 @@
 # HerbAura — Premium Herbal E-Commerce
 
-A full-stack herbal products store: **Flask (Python) + SQLite** backend and a
-**vanilla HTML5 / CSS3 / JavaScript** frontend (no frameworks, no build step).
+A full-stack herbal products store: **Flask (Python) + PostgreSQL (Neon)**
+backend and a **vanilla HTML5 / CSS3 / JavaScript** frontend (no frameworks,
+no build step). Deployed on Render with Gunicorn.
 
 ## Features
 
@@ -25,33 +26,62 @@ frontend/
   script.js       # hash router + API client + all page logic
 backend/
   app.py          # Flask app and JSON API
-  database.py     # SQLite schema + sample data seeding
-  herbaura.db     # created automatically on first run
+  database.py     # PostgreSQL schema + sample data seeding
 requirements.txt
 ```
 
 ## Run locally
 
 ```bash
+export DATABASE_URL="postgresql://user:password@localhost:5432/herbaura"
+export SECRET_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+export ADMIN_EMAIL="you@example.com"
+export ADMIN_PASSWORD="choose-a-strong-password"
+
 pip install -r requirements.txt
 python backend/app.py
 ```
 
 Open http://127.0.0.1:5000 in your browser.
 
-## Demo accounts
+## Deploying to Render (with Neon PostgreSQL)
 
-| Role     | Email               | Password  |
-|----------|---------------------|-----------|
-| Admin    | admin@herbaura.com  | admin123  |
-| Customer | demo@herbaura.com   | demo123   |
+1. **Create a Neon database** at https://neon.tech and copy the pooled
+   connection string (it looks like
+   `postgresql://user:pass@ep-xxx-pooler.region.aws.neon.tech/neondb`).
+2. **Push this repo to GitHub**, then create a **Web Service** on Render and
+   connect the repository.
+3. **Configure the service:**
+   - Runtime: Python 3
+   - Build command: `pip install -r requirements.txt`
+   - Start command: `gunicorn backend.app:app --workers 2 --threads 4 --timeout 120 --bind 0.0.0.0:$PORT`
+4. **Add environment variables** (Render dashboard → Environment):
+
+   | Variable         | Value                                              |
+   |------------------|----------------------------------------------------|
+   | `DATABASE_URL`   | your Neon connection string (mark as Secret)       |
+   | `SECRET_KEY`     | a long random string — generate with `python3 -c "import secrets; print(secrets.token_hex(32))"` (Secret) |
+   | `ADMIN_EMAIL`    | email for the initial admin account                |
+   | `ADMIN_PASSWORD` | a strong password for that admin (Secret)          |
+
+   Render sets `PORT` automatically — do not override it.
+5. **Deploy.** On first start the app creates all tables and seeds 5
+   categories and 15 sample products automatically. The initial admin account
+   is created from `ADMIN_EMAIL` / `ADMIN_PASSWORD` only if the users table
+   is empty — to reset it later, create a new admin manually or truncate the
+   users table.
+
+Sign in with the admin account created from `ADMIN_EMAIL` / `ADMIN_PASSWORD`.
+Keep `ADMIN_PASSWORD` safe — there is no password-reset flow yet.
 
 ## Notes
 
-- The database file `backend/herbaura.db` is created and seeded with 15 sample
-  products on first start. Delete it to re-seed from scratch.
-- Payment is intentionally not integrated. `POST /api/orders` records the order
-  with `payment_status = 'pending'`, so a gateway (Stripe, Razorpay, …) can be
-  added later without schema changes.
-- Set the `SECRET_KEY` environment variable in production to keep sessions
-  stable across server restarts.
+- PostgreSQL (Neon) is required in production; `DATABASE_URL` is the only
+  database configuration.
+- Payment is intentionally not integrated. `POST /api/orders` records the
+  order with `payment_status = 'pending'`, so a gateway (Razorpay, Stripe, …)
+  can be added later without schema changes.
+- Database credentials, API keys and passwords are read from environment
+  variables only — never hardcoded in the source.
+- If `ADMIN_EMAIL` / `ADMIN_PASSWORD` are not set, no admin account is
+  created and a warning is logged at startup.
