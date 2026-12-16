@@ -1,7 +1,15 @@
 """
 HerbAura - Flask application
 Serves the vanilla JS frontend and exposes the JSON API used by it.
-Run:  python backend/app.py   (http://127.0.0.1:5000)
+
+Local:   python backend/app.py   (http://127.0.0.1:5000)
+Render:  gunicorn backend.app:app   (see README)
+
+Required environment variables:
+  DATABASE_URL     Neon/PostgreSQL connection string
+  SECRET_KEY       session signing key (generate: python -c "import secrets; print(secrets.token_hex(32))")
+  ADMIN_EMAIL      initial admin account email (created on first start only)
+  ADMIN_PASSWORD   initial admin account password
 """
 import os
 import random
@@ -9,19 +17,25 @@ import re
 import secrets
 from functools import wraps
 
-from flask import Flask, jsonify, render_template, request, session
+from flask import Flask, g, jsonify, request, send_from_directory, session
 from flask_cors import CORS
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from database import DB_PATH, get_db, init_db
+try:  # supports both `python backend/app.py` and `gunicorn backend.app:app`
+    from database import get_db, init_db
+except ImportError:
+    from backend.database import get_db, init_db
 
-app = Flask(
-    __name__,
-    template_folder=os.path.join(os.path.dirname(__file__), "..", "frontend"),
-    static_folder=None,
-)
+FRONTEND_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "frontend"))
+
+app = Flask(__name__, static_folder=None)
 CORS(app, supports_credentials=True)
-app.secret_key = os.environ.get("SECRET_KEY", secrets.token_hex(32))
+app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
+
+# Initialize tables and seed sample data safely on startup (idempotent,
+# guarded by a database-level lock so concurrent workers cannot double-seed).
+init_db()
+
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 ORDER_STATUSES = ["pending", "paid", "shipped", "delivered", "cancelled"]
@@ -29,7 +43,19 @@ ORDER_STATUSES = ["pending", "paid", "shipped", "delivered", "cancelled"]
 
 # ------------------------------------------------------------------ helpers
 def db():
-    return get_db()
+    """One PostgreSQL connection per request, shared across all queries."""
+    if "db" not in g:
+        g.db = get_db()
+    return g.db
+
+
+@app.teardown_appcontext
+def _close_db(exc):
+    conn = g.pop("db", None)
+    if conn is not None:
+        if exc is not None:
+            conn.rollback()
+        conn.close()
 
 
 def current_user():
@@ -66,10 +92,6 @@ def admin_required(f):
     return wrapper
 
 
-def valid_password(pw):
-    return isinstance(pw, str) and len(pw) >= 6
-
-
 def order_with_items(order_row):
     order = dict(order_row)
     items = db().execute(
@@ -83,7 +105,12 @@ def order_with_items(order_row):
 # ------------------------------------------------------------------ pages
 @app.route("/")
 def index():
-    return render_template("index.html")
+    return send_from_directory(FRONTEND_DIR, "index.html")
+
+
+@app.route("/<path:filename>")
+def static_files(filename):
+    return send_from_directory(FRONTEND_DIR, filename)
 
 
 # ------------------------------------------------------------------ auth
@@ -98,7 +125,7 @@ def register():
         return jsonify({"error": "Please enter your full name."}), 400
     if not EMAIL_RE.match(email):
         return jsonify({"error": "Please enter a valid email address."}), 400
-    if not valid_password(password):
+    if not isinstance(password, str) or len(password) < 6:
         return jsonify({"error": "Password must be at least 6 characters."}), 400
 
     conn = db()
@@ -109,9 +136,10 @@ def register():
         )
         conn.commit()
     except Exception:
+        conn.rollback()
         return jsonify({"error": "An account with this email already exists."}), 409
 
-    user = cur.execute(
+    user = conn.execute(
         "SELECT id, full_name, email, is_admin FROM users WHERE id = ?", (cur.lastrowid,)
     ).fetchone()
     session["user_id"] = user["id"]
@@ -178,7 +206,7 @@ def products():
         query += " AND c.slug = ?"
         params.append(category)
     if search:
-        query += " AND (p.name LIKE ? OR p.description LIKE ?)"
+        query += " AND (p.name ILIKE ? OR p.description ILIKE ?)"
         params.extend([f"%{search}%", f"%{search}%"])
     if min_price is not None and min_price != "":
         query += " AND p.price >= ?"
@@ -564,6 +592,4 @@ def admin_delete_product(user, product_id):
 
 # ------------------------------------------------------------------ main
 if __name__ == "__main__":
-    if not os.path.exists(DB_PATH):
-        init_db()
-    app.run(debug=True, port=5000)
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)

@@ -1,14 +1,22 @@
 """
-HerbAura - SQLite database layer
-Creates all tables and seeds sample data (5 categories, 15 products,
-admin user, demo customer).
+HerbAura - PostgreSQL database layer (Neon compatible)
+
+- Reads the connection string from the DATABASE_URL environment variable.
+- Creates all tables idempotently and seeds sample data (5 categories,
+  15 products) on first start.
+- Creates one initial admin account from ADMIN_EMAIL / ADMIN_PASSWORD
+  environment variables (never hardcoded).
+- Provides a small sqlite-style cursor wrapper (execute(...), fetchone(),
+  fetchall(), lastrowid, "?" placeholders) so the existing app.py query
+  code keeps working unchanged.
 """
 import os
-import sqlite3
 
+import psycopg
+from psycopg.rows import dict_row
 from werkzeug.security import generate_password_hash
 
-DB_PATH = os.path.join(os.path.dirname(__file__), "herbaura.db")
+DATABASE_URL = os.environ.get("DATABASE_URL", "").replace("postgres://", "postgresql://")
 
 SAMPLE_PRODUCTS = [
     # name, category_id, price, description, ingredients, usage, stock, rating, reviews, image
@@ -142,121 +150,180 @@ SAMPLE_PRODUCTS = [
     ),
 ]
 
-HERO_IMAGE = (
-    "https://images.pexels.com/photos/5852288/pexels-photo-5852288.jpeg?auto=compress&cs=tinysrgb&h=650&w=940"
-)
+
+def _connect(conninfo: str | None = None):
+    url = conninfo or DATABASE_URL
+    if not url:
+        raise RuntimeError(
+            "DATABASE_URL environment variable is not set. "
+            "Set it to your Neon PostgreSQL connection string."
+        )
+    # Neon and most managed providers require TLS; local URLs are left untouched.
+    if "sslmode=" not in url and "localhost" not in url and "127.0.0.1" not in url:
+        url += ("&" if "?" in url else "?") + "sslmode=require"
+    return psycopg.connect(url, row_factory=dict_row, connect_timeout=15)
 
 
-def get_db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    return conn
+class _Cursor:
+    """sqlite-style cursor over a psycopg cursor (uses "?" placeholders)."""
+
+    def __init__(self, cur):
+        self._cur = cur
+        self.lastrowid = None
+
+    def execute(self, query, params=None):
+        q = query.replace("?", "%s")
+        is_insert = q.lstrip().upper().startswith("INSERT")
+        if is_insert and "returning" not in q.lower():
+            q += " RETURNING id"
+        self._cur.execute(q, list(params or ()))
+        self.lastrowid = None
+        if self._cur.description:
+            row = self._cur.fetchone()
+            if row and is_insert:
+                self.lastrowid = row["id"]
+        return self
+
+    def fetchone(self):
+        return self._cur.fetchone()
+
+    def fetchall(self):
+        return self._cur.fetchall()
 
 
-def init_db():
-    conn = get_db()
-    cur = conn.cursor()
-    cur.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            full_name TEXT NOT NULL,
-            email TEXT NOT NULL UNIQUE,
-            password_hash TEXT NOT NULL,
-            is_admin INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL DEFAULT (datetime('now'))
-        );
+class _Connection:
+    def __init__(self, conn):
+        self._conn = conn
 
-        CREATE TABLE IF NOT EXISTS categories (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL UNIQUE,
-            slug TEXT NOT NULL UNIQUE,
-            description TEXT
-        );
+    def cursor(self):
+        return _Cursor(self._conn.cursor())
 
-        CREATE TABLE IF NOT EXISTS products (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
-            category_id INTEGER NOT NULL REFERENCES categories(id),
-            price REAL NOT NULL CHECK (price >= 0),
-            description TEXT NOT NULL,
-            ingredients TEXT NOT NULL,
-            usage_instructions TEXT NOT NULL,
-            stock INTEGER NOT NULL DEFAULT 0 CHECK (stock >= 0),
-            rating REAL NOT NULL DEFAULT 0 CHECK (rating BETWEEN 0 AND 5),
-            review_count INTEGER NOT NULL DEFAULT 0,
-            image_url TEXT,
-            is_active INTEGER NOT NULL DEFAULT 1,
-            created_at TEXT NOT NULL DEFAULT (datetime('now'))
-        );
+    def execute(self, query, params=None):
+        cur = self.cursor()
+        return cur.execute(query, params)
 
-        CREATE TABLE IF NOT EXISTS cart_items (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-            product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
-            quantity INTEGER NOT NULL DEFAULT 1 CHECK (quantity > 0),
-            UNIQUE (user_id, product_id)
-        );
+    def commit(self):
+        self._conn.commit()
 
-        CREATE TABLE IF NOT EXISTS wishlist_items (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-            product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
-            added_at TEXT NOT NULL DEFAULT (datetime('now')),
-            UNIQUE (user_id, product_id)
-        );
+    def rollback(self):
+        self._conn.rollback()
 
-        CREATE TABLE IF NOT EXISTS orders (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            order_number TEXT NOT NULL UNIQUE,
-            user_id INTEGER NOT NULL REFERENCES users(id),
-            status TEXT NOT NULL DEFAULT 'pending'
-                CHECK (status IN ('pending', 'paid', 'shipped', 'delivered', 'cancelled')),
-            subtotal REAL NOT NULL,
-            shipping REAL NOT NULL,
-            total REAL NOT NULL,
-            payment_status TEXT NOT NULL DEFAULT 'pending',
-            payment_method TEXT NOT NULL DEFAULT 'cash_on_delivery',
-            customer_name TEXT NOT NULL,
-            email TEXT NOT NULL,
-            phone TEXT NOT NULL,
-            address_line1 TEXT NOT NULL,
-            address_line2 TEXT,
-            city TEXT NOT NULL,
-            state TEXT NOT NULL,
-            postal_code TEXT NOT NULL,
-            country TEXT NOT NULL,
-            notes TEXT,
-            created_at TEXT NOT NULL DEFAULT (datetime('now'))
-        );
-
-        CREATE TABLE IF NOT EXISTS order_items (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
-            product_id INTEGER NOT NULL REFERENCES products(id),
-            product_name TEXT NOT NULL,
-            price REAL NOT NULL,
-            quantity INTEGER NOT NULL CHECK (quantity > 0)
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_products_category ON products(category_id);
-        CREATE INDEX IF NOT EXISTS idx_cart_user ON cart_items(user_id);
-        CREATE INDEX IF NOT EXISTS idx_wishlist_user ON wishlist_items(user_id);
-        CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id);
-        CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id);
-        """
-    )
-    conn.commit()
-
-    if cur.execute("SELECT COUNT(*) FROM categories").fetchone()[0] == 0:
-        seed(conn)
-    conn.close()
+    def close(self):
+        self._conn.close()
 
 
-def seed(conn):
-    cur = conn.cursor()
-    cur.executescript(
+def get_db() -> _Connection:
+    return _Connection(_connect())
+
+
+def init_db(conninfo: str | None = None):
+    conn = _connect(conninfo)
+    try:
+        cur = conn.cursor()
+        # Transaction-level advisory lock: serializes schema creation and
+        # seeding across concurrent Gunicorn workers; released on commit.
+        cur.execute("SELECT pg_advisory_xact_lock(729381)")
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                id SERIAL PRIMARY KEY,
+                full_name TEXT NOT NULL,
+                email TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                is_admin INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+            );
+
+            CREATE TABLE IF NOT EXISTS categories (
+                id SERIAL PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE,
+                slug TEXT NOT NULL UNIQUE,
+                description TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS products (
+                id SERIAL PRIMARY KEY,
+                name TEXT NOT NULL,
+                category_id INTEGER NOT NULL REFERENCES categories(id),
+                price DOUBLE PRECISION NOT NULL CHECK (price >= 0),
+                description TEXT NOT NULL,
+                ingredients TEXT NOT NULL,
+                usage_instructions TEXT NOT NULL,
+                stock INTEGER NOT NULL DEFAULT 0 CHECK (stock >= 0),
+                rating DOUBLE PRECISION NOT NULL DEFAULT 0 CHECK (rating BETWEEN 0 AND 5),
+                review_count INTEGER NOT NULL DEFAULT 0,
+                image_url TEXT,
+                is_active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT (to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+            );
+
+            CREATE TABLE IF NOT EXISTS cart_items (
+                id SERIAL PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+                quantity INTEGER NOT NULL DEFAULT 1 CHECK (quantity > 0),
+                UNIQUE (user_id, product_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS wishlist_items (
+                id SERIAL PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+                added_at TEXT NOT NULL DEFAULT (to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')),
+                UNIQUE (user_id, product_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS orders (
+                id SERIAL PRIMARY KEY,
+                order_number TEXT NOT NULL UNIQUE,
+                user_id INTEGER NOT NULL REFERENCES users(id),
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending', 'paid', 'shipped', 'delivered', 'cancelled')),
+                subtotal DOUBLE PRECISION NOT NULL,
+                shipping DOUBLE PRECISION NOT NULL,
+                total DOUBLE PRECISION NOT NULL,
+                payment_status TEXT NOT NULL DEFAULT 'pending',
+                payment_method TEXT NOT NULL DEFAULT 'cash_on_delivery',
+                customer_name TEXT NOT NULL,
+                email TEXT NOT NULL,
+                phone TEXT NOT NULL,
+                address_line1 TEXT NOT NULL,
+                address_line2 TEXT,
+                city TEXT NOT NULL,
+                state TEXT NOT NULL,
+                postal_code TEXT NOT NULL,
+                country TEXT NOT NULL,
+                notes TEXT,
+                created_at TEXT NOT NULL DEFAULT (to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+            );
+
+            CREATE TABLE IF NOT EXISTS order_items (
+                id SERIAL PRIMARY KEY,
+                order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+                product_id INTEGER NOT NULL REFERENCES products(id),
+                product_name TEXT NOT NULL,
+                price DOUBLE PRECISION NOT NULL,
+                quantity INTEGER NOT NULL CHECK (quantity > 0)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_products_category ON products(category_id);
+            CREATE INDEX IF NOT EXISTS idx_cart_user ON cart_items(user_id);
+            CREATE INDEX IF NOT EXISTS idx_wishlist_user ON wishlist_items(user_id);
+            CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id);
+            CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id);
+            """
+        )
+
+        # Seed only when the store is empty (first deploy).
+        if cur.execute("SELECT COUNT(*) AS n FROM categories").fetchone()["n"] == 0:
+            _seed(cur)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _seed(cur):
+    cur.execute(
         """
         INSERT INTO categories (id, name, slug, description) VALUES
             (1, 'Herbal Hair Care', 'hair-care',
@@ -281,17 +348,21 @@ def seed(conn):
             """,
             p,
         )
-    cur.execute(
-        "INSERT INTO users (full_name, email, password_hash, is_admin) VALUES (?, ?, ?, 1)",
-        ("HerbAura Admin", "admin@herbaura.com", generate_password_hash("admin123")),
-    )
-    cur.execute(
-        "INSERT INTO users (full_name, email, password_hash, is_admin) VALUES (?, ?, ?, 0)",
-        ("Demo Customer", "demo@herbaura.com", generate_password_hash("demo123")),
-    )
-    conn.commit()
+
+    admin_email = os.environ.get("ADMIN_EMAIL", "").strip().lower()
+    admin_password = os.environ.get("ADMIN_PASSWORD", "")
+    if admin_email and admin_password:
+        cur.execute(
+            "INSERT INTO users (full_name, email, password_hash, is_admin) VALUES (?, ?, ?, 1)",
+            ("HerbAura Admin", admin_email, generate_password_hash(admin_password)),
+        )
+    else:
+        print(
+            "WARNING: ADMIN_EMAIL / ADMIN_PASSWORD not set — no admin account "
+            "was created. Set both variables and restart to create one."
+        )
 
 
 if __name__ == "__main__":
     init_db()
-    print(f"Database ready at {DB_PATH}")
+    print("Database initialized and seeded (if empty).")
