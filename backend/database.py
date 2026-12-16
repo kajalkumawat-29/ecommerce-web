@@ -161,7 +161,10 @@ def _connect(conninfo: str | None = None):
     # Neon and most managed providers require TLS; local URLs are left untouched.
     if "sslmode=" not in url and "localhost" not in url and "127.0.0.1" not in url:
         url += ("&" if "?" in url else "?") + "sslmode=require"
-    return psycopg.connect(url, row_factory=dict_row, connect_timeout=15)
+    conn = psycopg.connect(url, row_factory=dict_row, connect_timeout=15)
+    conn.execute("SET client_encoding TO 'utf8'")
+    conn.commit()
+    return conn
 
 
 class _Cursor:
@@ -175,12 +178,12 @@ class _Cursor:
         q = query.replace("?", "%s")
         is_insert = q.lstrip().upper().startswith("INSERT")
         if is_insert and "returning" not in q.lower():
-            q += " RETURNING id"
+            q = q.rstrip().rstrip(";") + " RETURNING id"
         self._cur.execute(q, list(params or ()))
         self.lastrowid = None
-        if self._cur.description:
+        if is_insert and self._cur.description:
             row = self._cur.fetchone()
-            if row and is_insert:
+            if row:
                 self.lastrowid = row["id"]
         return self
 
@@ -217,7 +220,7 @@ def get_db() -> _Connection:
 
 
 def init_db(conninfo: str | None = None):
-    conn = _connect(conninfo)
+    conn = _Connection(_connect(conninfo))
     try:
         cur = conn.cursor()
         # Transaction-level advisory lock: serializes schema creation and
